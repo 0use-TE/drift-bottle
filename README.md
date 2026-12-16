@@ -2,7 +2,7 @@
 
 写一张纸条装进瓶子扔进海里，再捞起陌生人的瓶子。捞到的人可以回信，瓶主也能回复，每段对话只有你们两个人能看到。
 
-**在线地址：** https://0use-te.github.io/drift-bottle/
+**在线地址：** https://0use.net/drift-bottle/
 
 ## 怎么玩
 
