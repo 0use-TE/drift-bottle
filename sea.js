@@ -121,6 +121,8 @@ window.createSea = (cv, on) => {
   const DASHES = Array.from({ length: 46 }, () => ({ d: 0.08 + rnd() * 0.9, x: rnd(), l: 0.5 + rnd(), p: rnd() * TAU }));
   const GRAINS = Array.from({ length: 150 }, () => ({ x: rnd(), y: rnd(), a: 0.1 + rnd() * 0.2 }));
 
+  const LANTERNS = Array.from({ length: 9 }, (_, i) => ({ x: 0.24 + ((i * 0.37) % 1) * 0.66, p: (i * 0.618) % 1, s: 0.75 + rnd() * 0.6, v: 0.009 + rnd() * 0.005, q: rnd() * TAU }));
+
   // ---------- 形状 ----------
   const circle = (x, y, r) => { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, TAU); };
   const GLASS = [[190, 236, 232], [178, 222, 168], [240, 205, 140]];
@@ -278,6 +280,74 @@ window.createSea = (cv, on) => {
     ctx.restore();
   }
 
+  // 一团柔光：先画成小图，用的时候直接贴，比每帧建渐变省
+  const glowCv = document.createElement('canvas');
+  glowCv.width = glowCv.height = 96;
+  {
+    const c = glowCv.getContext('2d'), g = c.createRadialGradient(48, 48, 0, 48, 48, 48);
+    g.addColorStop(0, 'rgba(255,206,120,1)'); g.addColorStop(0.35, 'rgba(255,184,92,.38)'); g.addColorStop(1, 'rgba(255,170,80,0)');
+    c.fillStyle = g; c.fillRect(0, 0, 96, 96);
+  }
+  const glow = (x, y, rx, ry, a) => { ctx.globalAlpha = clamp(a, 0, 1); ctx.drawImage(glowCv, x - rx, y - ry, rx * 2, ry * 2); ctx.globalAlpha = 1; };
+
+  // 孔明灯：黄昏和夜里从海平线慢慢升起来，水面有倒影
+  function lanterns(t) {
+    const on_ = clamp((P.dark - 0.3) * 5, 0, 1);
+    if (!on_) return;
+    for (const l of LANTERNS) {
+      const p = (l.p + t * l.v) % 1, s = l.s * k * lerp(1, 0.55, p);
+      const x = (l.x + p * 0.07) * w + Math.sin(t * 0.35 + l.q) * 9 * k, y = lerp(hz - 6, -30, p);
+      const a = on_ * clamp(p * 9, 0, 1) * clamp((1 - p) * 5, 0, 1), flick = 0.86 + Math.sin(t * 3.1 + l.q * 5) * 0.1;
+      glow(x, y, 30 * s, 30 * s, a * 0.75 * flick);
+      glow(x, hz + (hz - y) * 0.3 + 8, 10 * s, 24 * s, a * 0.4 * (1 - p));
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#f08a3c';
+      ctx.beginPath(); ctx.moveTo(x - 4.6 * s, y + 7 * s); ctx.quadraticCurveTo(x - 9 * s, y - 8 * s, x, y - 9 * s); ctx.quadraticCurveTo(x + 9 * s, y - 8 * s, x + 4.6 * s, y + 7 * s); ctx.fill();
+      ctx.fillStyle = '#ffe3a0'; ctx.beginPath(); ctx.ellipse(x, y + 3 * s, 3.4 * s, 4.4 * s, 0, 0, TAU); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // 一小群鱼接连跃出水面
+  function fishJump() {
+    const d = 0.26 + Math.random() * 0.3, dir = Math.random() < 0.5 ? -1 : 1, x0 = w * (0.25 + Math.random() * 0.5), s = sAt(d), y0 = yAt(d);
+    for (let i = 0; i < 3; i++) setTimeout(() => {
+      if (reduce.matches || document.hidden) return;
+      const x = x0 - dir * i * 26 * s, far = 92 * s, up = (54 - i * 8) * s;
+      ripple(x, y0, s * 0.6);
+      add(900, (p) => {
+        const c = Math.cos(p * Math.PI);
+        ctx.save(); ctx.translate(x + dir * far * p, y0 - Math.sin(p * Math.PI) * up);
+        ctx.scale(dir * s * 0.95, s * 0.95); ctx.rotate(-c * 0.95);
+        ctx.fillStyle = css(mix([84, 128, 156], P.near, P.dark * 0.45));
+        ctx.beginPath(); ctx.moveTo(14, 0); ctx.quadraticCurveTo(2, -9, -10, -1); ctx.lineTo(-18, -7); ctx.lineTo(-16, 0); ctx.lineTo(-18, 7); ctx.lineTo(-10, 1); ctx.quadraticCurveTo(2, 8, 14, 0); ctx.fill();
+        ctx.fillStyle = css(mix([236, 246, 248], P.near, P.dark * 0.35));
+        ctx.beginPath(); ctx.moveTo(13, 0.6); ctx.quadraticCurveTo(2, 8, -9, 1); ctx.quadraticCurveTo(3, 3, 13, 0.6); ctx.fill();
+        ctx.fillStyle = '#1c2a35'; ctx.beginPath(); circle(8.5, -1.6, 1.2); ctx.fill();
+        ctx.restore();
+      }, () => splash(x + dir * far, y0, s * 0.5));
+    }, i * 170);
+  }
+
+  // 指针划过海面留下的光点，夜里像荧光海
+  const trail = [];
+  function sparkle(x, y) {
+    const now = performance.now(), last = trail[trail.length - 1];
+    if (reduce.matches || y < hz + 6 || y > shore || (last && now - last.t0 < 28)) return;
+    const s = sAt(Math.pow((y - hz) / (shore - hz), 1 / 1.45));
+    trail.push({ t0: now, x: x + (Math.random() - 0.5) * 26 * s, y: y + (Math.random() - 0.5) * 12 * s, r: (1.3 + Math.random() * 2.2) * s, vx: (Math.random() - 0.5) * 16 });
+    if (trail.length > 60) trail.shift();
+  }
+  function drawTrail(now) {
+    while (trail.length && now - trail[0].t0 > 1300) trail.shift();
+    const c = mix([255, 255, 255], [112, 246, 228], P.dark);
+    for (const o of trail) {
+      const p = (now - o.t0) / 1300, a = Math.sin(Math.min(1, p * 5) * Math.PI / 2) * (1 - p), x = o.x + o.vx * p;
+      if (P.dark > 0.3) { ctx.fillStyle = css(c, a * 0.2 * P.dark); ctx.beginPath(); ctx.ellipse(x, o.y, o.r * 4.5, o.r * 2.4, 0, 0, TAU); ctx.fill(); }
+      ctx.fillStyle = css(c, a); ctx.beginPath(); ctx.ellipse(x, o.y, o.r * 1.5, o.r * 0.8, 0, 0, TAU); ctx.fill();
+    }
+  }
+
   function pill(text, x, y) {
     ctx.font = '600 13px system-ui, "PingFang SC", "Microsoft YaHei", sans-serif';
     const tw = ctx.measureText(text).width + 22;
@@ -293,7 +363,7 @@ window.createSea = (cv, on) => {
   const flying = new Set();  // 还在空中的、自己的瓶子
   const fx = [];             // 水花、涟漪、扔、捞
   let hover = null, crab = null, whale = null, shoot = null;
-  let nextCrab = T0 + 3500, nextWhale = T0 + 14000, nextShoot = T0 + 5000;
+  let nextCrab = T0 + 3500, nextWhale = T0 + 14000, nextShoot = T0 + 5000, nextFish = T0 + 2500;
 
   function spot() { // 在十几个随机位置里挑离别的瓶子最远的
     let best = null, bd = -1;
@@ -325,6 +395,7 @@ window.createSea = (cv, on) => {
     const ang = (f.ph > 3 ? 1 : -1) * 0.62 + Math.sin(t * 0.9 + f.ph) * 0.13 + jolt;
     const cy = q.y - 9 * s, o = { tint: f.tint, own: f.own };
     f.at = { x: q.x, y: cy, r: Math.max(28, 36 * s) };
+    if (P.dark > 0.3) glow(q.x, cy + 4 * s, 62 * s, 48 * s, (P.dark - 0.3) * (0.62 + Math.sin(t * 1.3 + f.ph) * 0.14));   // 夜里信在瓶子里发光
     ctx.save(); ctx.globalAlpha = 0.22; bottle(q.x, cy, ang, s, o); ctx.restore();   // 水下的部分
     ctx.save(); ctx.beginPath(); ctx.rect(q.x - 70 * s, cy - 70 * s, 140 * s, q.y + 5 * s - cy + 70 * s); ctx.clip();
     bottle(q.x, cy, ang, s, o); ctx.restore();
@@ -387,7 +458,9 @@ window.createSea = (cv, on) => {
 
     // 海：一层层往岸边推，瓶子插在对应的远近之间
     ctx.fillStyle = css(P.far); ctx.fillRect(0, hz, w, yAt(1.5 / LAYERS) - hz + 8);
+    lanterns(t);
     boat(t);
+    if (live && now > nextFish) { nextFish = now + 7000 + Math.random() * 8000; fishJump(); }
     if (live && !whale && now > nextWhale) whale = { t0: now, x: w * (0.3 + Math.random() * 0.35), d: 0.14 };
     let fi = 0;
     for (let i = 1; i <= LAYERS; i++) {
@@ -424,6 +497,8 @@ window.createSea = (cv, on) => {
       ctx.beginPath(); ctx.moveTo(x - l, y); ctx.quadraticCurveTo(x, y - 2 - s.d * 4, x + l, y); ctx.stroke();
     }
     ctx.globalAlpha = 1;
+
+    drawTrail(now);
 
     // 沙滩：湿沙、泡沫边、干沙
     const edge = (off) => { ctx.beginPath(); for (let x = 0; x <= w + 12; x += 12) { const y = shoreY(x, t) + off + Math.sin(x / 26 + t * 1.3) * 1.6; if (x) ctx.lineTo(x, y); else ctx.moveTo(x, y); } };
@@ -549,6 +624,7 @@ window.createSea = (cv, on) => {
   const xy = (e) => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   const LINES = ['我只是路过', '横着走才是正经走法', '别捞我，我不是瓶子', '今天的沙子有点烫脚', '你也在等回信吗？', '刚才那个浪不是我弄的'];
   cv.addEventListener('pointermove', (e) => {
+    sparkle(...xy(e));
     if (e.pointerType === 'touch') return;
     const o = find(...xy(e)); hover = o && o.f ? o.f : null;
     cv.style.cursor = o ? 'pointer' : ''; if (reduce.matches) kick();
