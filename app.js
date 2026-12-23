@@ -15,7 +15,11 @@
     get(k) { try { return localStorage.getItem(k); } catch { return null; } },
     set(k, v) { try { localStorage.setItem(k, v); } catch { /* 无痕模式等 */ } },
   };
-  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+  // 系统要求“减少动态效果”时海面静止；访客可以自己点“让海动起来”，选择会记住
+  const lessMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const reduce = { get matches() { return lessMotion.matches && store.get('db-motion') !== '1'; } };
+  // 数据库函数抛出的是中文；断网之类的英文报错换成人话
+  const say = (ex, fallback) => (/[\u4e00-\u9fff]/.test((ex && ex.message) || '') ? ex.message : fallback);
 
   // ---------- 状态 ----------
   let uid = null;
@@ -64,7 +68,7 @@
         const [m, p, r] = await Promise.all([
           sb.from('bottle_bottles').select('id,body,signature,pick_count,hidden,created_at')
             .eq('author', uid).order('id', { ascending: false }),
-          sb.from('bottle_picks').select('bottle_id,picker,owner,picked_at,bottle:bottle_bottles(id,body,signature,created_at,pick_count)')
+          sb.from('bottle_picks').select('bottle_id,picker,owner,picked_at,bottle:bottle_bottles(id,body,signature,created_at,pick_count,hidden)')
             .order('picked_at', { ascending: false }),
           sb.from('bottle_replies').select('id,bottle_id,picker,owner,author,body,created_at')
             .order('id', { ascending: true }).limit(1000),
@@ -158,551 +162,129 @@
   function toast(msg) {
     const el = $('#toast');
     el.textContent = msg;
-    el.hidden = false;
+    el.classList.add('on');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+    toastTimer = setTimeout(() => el.classList.remove('on'), 3600);
   }
   function banner(msg) {
-    const el = $('#banner');
-    el.textContent = msg || '';
-    el.hidden = !msg;
-  }
-  function showCount() {
-    $('#seaCount').textContent = floating > 0 ? `海面上漂着 ${floating} 个瓶子 · 点一个就能捞` : '海面上还没有瓶子，扔第一个吧';
+    $('#banner').textContent = msg || '';
+    $('#banner').hidden = !msg;
   }
 
-  // ---------- 海面动画 ----------
-  const sea = (() => {
-    const cv = $('#sea');
-    const ctx = cv.getContext('2d');
-    const C = {};
-    const darkQ = window.matchMedia('(prefers-color-scheme: dark)');
-    let w = 0, h = 0, dpr = 1, raf = 0;
-    const t0 = performance.now();
-    const floats = [];
-    const anims = [];
-    let rest = null;
-    let crab = null;
-    let nextCrab = performance.now() + 5000;
-    let shoot = null;
-    let nextStar = performance.now() + 5000;
-    const handlers = { bottle: null, crab: null };
-    const TINTS = ['rgba(200,244,238,.62)', 'rgba(196,232,176,.62)', 'rgba(244,222,170,.62)'];
-    const SHELL_COLORS = ['#f2b6a0', '#fde7c8', '#e9a3bd'];
-
-    // 固定种子的随机数：装饰物每次打开位置都一样
-    function rng(seed) {
-      let s = seed >>> 0;
-      return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
-    }
-    const rnd = rng(20261216);
-    const STARS = Array.from({ length: 80 }, () => ({ x: rnd(), y: rnd(), s: 0.6 + rnd() * 1.3, p: rnd() * 6.28 }));
-    const CLOUDS = Array.from({ length: 5 }, () => ({ x: rnd(), y: 0.12 + rnd() * 0.45, s: 0.6 + rnd() * 0.9, v: 0.004 + rnd() * 0.008 }));
-    const GLINTS = Array.from({ length: 28 }, () => ({ x: rnd(), y: rnd(), p: rnd() * 6.28, sp: 0.8 + rnd() * 1.6 }));
-    const GRAINS = Array.from({ length: 160 }, () => ({ x: rnd(), y: rnd(), s: 0.8 + rnd() * 1.2 }));
-    const SHELLS = Array.from({ length: 9 }, () => ({ x: 0.03 + rnd() * 0.94, y: 0.12 + rnd() * 0.5, kind: Math.floor(rnd() * 3), a: (rnd() - 0.5) * 1.4, c: Math.floor(rnd() * 3) }));
-
-    function readColors() {
-      const cs = getComputedStyle(document.documentElement);
-      for (const k of ['sky1', 'sky2', 'orb', 'sea1', 'sea2', 'sea3', 'foam', 'sand', 'sand2', 'cork', 'paper', 'cloud', 'gull', 'crab', 'grain']) {
-        C[k] = cs.getPropertyValue('--' + k).trim();
-      }
-    }
-    readColors();
-    darkQ.addEventListener('change', () => { readColors(); draw(); });
-
-    function size() {
-      const r = cv.getBoundingClientRect();
-      w = r.width; h = r.height;
-      dpr = window.devicePixelRatio || 1;
-      cv.width = Math.round(w * dpr);
-      cv.height = Math.round(h * dpr);
-      draw();
-    }
-    const seaObserver = new ResizeObserver(size);
-    seaObserver.observe(cv);
-
-    const now = () => (reduce.matches ? 0 : (performance.now() - t0) / 1000);
-    const horizon = () => h * 0.3;
-    const shore = () => h * 0.68;
-    const k = () => Math.max(0.75, Math.min(1.3, w / 900));
-    const layerY = (L) => horizon() + (shore() - horizon()) * (0.12 + L * 0.3);
-    const waveY = (L, x, t) => layerY(L)
-      + Math.sin(x / (70 + L * 40) + t * (0.7 + L * 0.2) + L) * (2 + L * 2.5)
-      + Math.sin(x / 31 - t * 1.3 + L * 2) * (1 + L * 0.6);
-    const shoreY = (x) => shore() + Math.sin(x / 120 + 1) * 6 + Math.sin(x / 47) * 2;
-    const floatX = (f, t) => (f.x + Math.sin(t * 0.06 + f.ph) * 0.03) * w;
-    const sandY = (f) => shore() + 16 + f * (h - shore() - 24);
-
-    function newFloat(L) {
-      return { x: 0.06 + Math.random() * 0.88, L: L ?? Math.floor(Math.random() * 3), ph: Math.random() * 6.28, tint: Math.floor(Math.random() * TINTS.length) };
-    }
-    function setCount(n) {
-      const want = Math.max(0, Math.min(9, n));
-      while (floats.length < want) floats.push(newFloat());
-      while (floats.length > want) floats.pop();
-      draw();
-    }
-
-    // ---- 画小东西 ----
-    function bottle(x, y, ang, s, tint, open) {
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(ang);
-      ctx.scale(s, s);
-      ctx.lineWidth = 1.4;
-      ctx.strokeStyle = 'rgba(255,255,255,.8)';
-      ctx.fillStyle = TINTS[tint || 0];
-      ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(-10, -16, 20, 30, 7); else ctx.rect(-10, -16, 20, 30);
-      ctx.fill(); ctx.stroke();
-      ctx.beginPath(); ctx.rect(-4.5, -25, 9, 10); ctx.fill(); ctx.stroke();
-      if (!open) { ctx.fillStyle = C.cork; ctx.fillRect(-5, -30, 10, 6); }
-      ctx.fillStyle = C.paper; ctx.fillRect(-5.5, -10, 11, 19);
-      ctx.fillStyle = 'rgba(120,100,60,.4)';
-      ctx.fillRect(-3.5, -6, 7, 1); ctx.fillRect(-3.5, -2, 7, 1); ctx.fillRect(-3.5, 2, 5, 1);
-      ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(-6, -11); ctx.lineTo(-6, 7); ctx.stroke();
-      ctx.restore();
-    }
-    function cloud(x, y, s) {
-      ctx.fillStyle = C.cloud;
-      ctx.beginPath();
-      ctx.arc(x, y, 16 * s, 0, Math.PI * 2);
-      ctx.arc(x + 18 * s, y - 7 * s, 20 * s, 0, Math.PI * 2);
-      ctx.arc(x + 40 * s, y, 15 * s, 0, Math.PI * 2);
-      ctx.arc(x + 20 * s, y + 5 * s, 16 * s, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    function gull(x, y, s, flap) {
-      const lift = (4 + flap * 4) * s;
-      ctx.strokeStyle = C.gull;
-      ctx.lineWidth = 2;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(x - 11 * s, y + flap * 2 * s);
-      ctx.quadraticCurveTo(x - 5 * s, y - lift, x, y);
-      ctx.quadraticCurveTo(x + 5 * s, y - lift, x + 11 * s, y + flap * 2 * s);
-      ctx.stroke();
-    }
-    function shell(x, y, sh, s, night) {
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(sh.a);
-      ctx.scale(s, s);
-      ctx.globalAlpha = night ? 0.5 : 0.95;
-      if (sh.kind === 0) {           // 扇贝
-        ctx.fillStyle = SHELL_COLORS[sh.c];
-        ctx.beginPath(); ctx.moveTo(0, 5); ctx.arc(0, 5, 10, Math.PI * 1.12, Math.PI * 1.88); ctx.closePath(); ctx.fill();
-        ctx.strokeStyle = 'rgba(150,90,70,.35)'; ctx.lineWidth = 1;
-        for (let i = -2; i <= 2; i++) { ctx.beginPath(); ctx.moveTo(0, 5); ctx.lineTo(i * 3.6, -4); ctx.stroke(); }
-      } else if (sh.kind === 1) {    // 海星
-        ctx.fillStyle = '#f08a5d';
-        ctx.beginPath();
-        for (let i = 0; i < 10; i++) {
-          const r = i % 2 ? 4 : 10, a = -Math.PI / 2 + i * Math.PI / 5;
-          ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
-        }
-        ctx.closePath(); ctx.fill();
-        ctx.fillStyle = 'rgba(255,230,200,.6)';
-        ctx.beginPath(); ctx.arc(0, 0, 1.5, 0, Math.PI * 2); ctx.fill();
-      } else {                       // 小石子
-        ctx.fillStyle = 'rgba(120,110,100,.55)';
-        ctx.beginPath(); ctx.ellipse(0, 0, 6, 4, 0, 0, Math.PI * 2); ctx.fill();
-        ctx.beginPath(); ctx.ellipse(9, 2, 3.5, 2.5, 0, 0, Math.PI * 2); ctx.fill();
-      }
-      ctx.restore();
-    }
-    function drawCrab(x, y, s, ms) {
-      const step = Math.sin(ms / 55);
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.scale(s, s);
-      ctx.strokeStyle = C.crab; ctx.fillStyle = C.crab;
-      ctx.lineWidth = 2; ctx.lineCap = 'round';
-      for (let i = 0; i < 3; i++) {
-        const kk = (i % 2 ? step : -step) * 2.5;
-        ctx.beginPath(); ctx.moveTo(-8, 1 + i * 2); ctx.lineTo(-16, 5 + i * 3 + kk); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(8, 1 + i * 2); ctx.lineTo(16, 5 + i * 3 - kk); ctx.stroke();
-      }
-      ctx.beginPath(); ctx.moveTo(-8, -3); ctx.lineTo(-13, -10 - step); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(8, -3); ctx.lineTo(13, -10 + step); ctx.stroke();
-      ctx.beginPath(); ctx.arc(-14, -12 - step, 3.5, 0, Math.PI * 2); ctx.fill();
-      ctx.beginPath(); ctx.arc(14, -12 + step, 3.5, 0, Math.PI * 2); ctx.fill();
-      ctx.beginPath(); ctx.ellipse(0, 0, 11, 7.5, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.moveTo(-3, -6); ctx.lineTo(-3, -11); ctx.moveTo(3, -6); ctx.lineTo(3, -11); ctx.stroke();
-      ctx.fillStyle = '#fff';
-      ctx.beginPath(); ctx.arc(-3, -12, 2.2, 0, Math.PI * 2); ctx.arc(3, -12, 2.2, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = '#222';
-      ctx.beginPath(); ctx.arc(-3, -12, 1, 0, Math.PI * 2); ctx.arc(3, -12, 1, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.arc(0, 0, 3, 0.2, Math.PI - 0.2); ctx.stroke();
-      ctx.restore();
-    }
-
-    function draw() {
-      if (!w || !h) return;
-      const t = now(), s = k(), hz = horizon(), sh = shore();
-      const ms = performance.now();
-      const night = darkQ.matches;
-      const live = !reduce.matches;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      // 天空
-      let g = ctx.createLinearGradient(0, 0, 0, hz);
-      g.addColorStop(0, C.sky1); g.addColorStop(1, C.sky2);
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, w, hz + 1);
-
-      if (night) {
-        ctx.fillStyle = '#ffffff';
-        for (const st of STARS) {
-          ctx.globalAlpha = 0.3 + 0.7 * Math.abs(Math.sin(t * 0.8 + st.p));
-          ctx.fillRect(st.x * w, st.y * hz * 0.9, st.s, st.s);
-        }
-        ctx.globalAlpha = 1;
-        if (live && !shoot && ms > nextStar) {
-          shoot = { t0: ms, x: w * (0.1 + Math.random() * 0.5), y: hz * (0.08 + Math.random() * 0.3) };
-          nextStar = ms + 9000 + Math.random() * 12000;
-        }
-        if (shoot) {
-          const p = (ms - shoot.t0) / 900;
-          if (p >= 1) shoot = null;
-          else {
-            const x = shoot.x + p * 160 * s, y = shoot.y + p * 60 * s;
-            const sg = ctx.createLinearGradient(x, y, x - 60 * s, y - 22 * s);
-            sg.addColorStop(0, `rgba(255,255,255,${1 - p})`); sg.addColorStop(1, 'rgba(255,255,255,0)');
-            ctx.strokeStyle = sg; ctx.lineWidth = 2;
-            ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 60 * s, y - 22 * s); ctx.stroke();
-          }
-        }
-      }
-
-      // 太阳 / 月亮
-      const R = Math.max(18, Math.min(w, h) * 0.05);
-      const ox = w * 0.8, oy = hz * 0.5;
-      const glow = ctx.createRadialGradient(ox, oy, R * 0.8, ox, oy, R * 3.4);
-      glow.addColorStop(0, night ? 'rgba(242,238,216,.22)' : 'rgba(255,244,196,.75)');
-      glow.addColorStop(1, 'rgba(255,255,255,0)');
-      ctx.fillStyle = glow;
-      ctx.fillRect(ox - R * 3.4, oy - R * 3.4, R * 6.8, R * 6.8);
-      ctx.fillStyle = C.orb;
-      ctx.beginPath(); ctx.arc(ox, oy, R, 0, Math.PI * 2); ctx.fill();
-      if (night) {
-        ctx.fillStyle = 'rgba(0,0,0,.07)';
-        ctx.beginPath();
-        ctx.arc(ox - R * 0.3, oy - R * 0.2, R * 0.22, 0, Math.PI * 2);
-        ctx.arc(ox + R * 0.35, oy + R * 0.3, R * 0.15, 0, Math.PI * 2);
-        ctx.arc(ox + R * 0.1, oy - R * 0.5, R * 0.1, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // 云
-      for (const c of CLOUDS) {
-        const cx = (((c.x + t * c.v * 0.3) % 1.3) - 0.15) * w;
-        cloud(cx, c.y * hz, c.s * s);
-      }
-      // 海鸥（白天）
-      if (!night) {
-        for (let i = 0; i < 3; i++) {
-          const gx = ((((t * (0.012 + i * 0.005)) + i * 0.37) % 1.3) - 0.15) * w;
-          const gy = hz * (0.22 + i * 0.13) + Math.sin(t * 0.9 + i) * 6;
-          gull(gx, gy, s * (0.75 + i * 0.15), Math.sin(t * (4.5 + i) + i));
-        }
-      }
-
-      // 海
-      ctx.fillStyle = C.sea3;
-      ctx.fillRect(0, hz, w, h - hz);
-      ctx.globalAlpha = 0.28;
-      ctx.fillStyle = C.orb;
-      for (let i = 0; i < 6; i++) {
-        const ww = R * (1.8 - i * 0.22) * (1 + 0.15 * Math.sin(t * 1.5 + i));
-        ctx.fillRect(ox - ww / 2, hz + 6 + i * 8, ww, 2);
-      }
-      ctx.globalAlpha = 1;
-
-      const cols = [C.sea3, C.sea2, C.sea1];
-      for (let L = 0; L < 3; L++) {
-        const ls = s * (0.62 + L * 0.2);
-        for (const f of floats) {
-          if (f.L !== L) continue;
-          const fx = floatX(f, t);
-          const fy = waveY(L, fx, t) - 3 * ls;
-          f.sx = fx; f.sy = fy; f.ss = ls;
-          bottle(fx, fy, Math.sin(t * 1.1 + f.ph) * 0.25 + 0.35, ls, f.tint);
-        }
-        ctx.beginPath();
-        ctx.moveTo(0, h);
-        for (let x = 0; x <= w + 8; x += 8) ctx.lineTo(x, waveY(L, x, t) + 7 * ls);
-        ctx.lineTo(w, h);
-        ctx.closePath();
-        ctx.fillStyle = cols[L];
-        ctx.fill();
-      }
-
-      // 海面闪光
-      ctx.fillStyle = '#ffffff';
-      for (const gl of GLINTS) {
-        const a = Math.pow(Math.max(0, Math.sin(t * gl.sp + gl.p)), 6);
-        if (a < 0.05) continue;
-        const gx = gl.x * w, gy = hz + 6 + gl.y * (sh - hz) * 0.8;
-        ctx.globalAlpha = a * (night ? 0.6 : 0.9);
-        ctx.fillRect(gx - 5, gy, 10, 1.5);
-        ctx.fillRect(gx - 0.75, gy - 3, 1.5, 7.5);
-      }
-      ctx.globalAlpha = 1;
-
-      // 沙滩
-      ctx.beginPath();
-      ctx.moveTo(0, h);
-      for (let x = 0; x <= w + 8; x += 8) ctx.lineTo(x, shoreY(x));
-      ctx.lineTo(w, h);
-      ctx.closePath();
-      g = ctx.createLinearGradient(0, sh, 0, h);
-      g.addColorStop(0, C.sand); g.addColorStop(1, C.sand2);
-      ctx.fillStyle = g;
-      ctx.fill();
-      ctx.fillStyle = C.grain;
-      for (const gr of GRAINS) ctx.fillRect(gr.x * w, sh + 10 + gr.y * (h - sh - 10), gr.s, gr.s);
-      for (const sl of SHELLS) shell(sl.x * w, sandY(sl.y), sl, s, night);
-
-      const swash = Math.sin(t * 0.8) * 5 * s;
-      ctx.beginPath();
-      for (let x = 0; x <= w + 8; x += 8) {
-        const y = shoreY(x) - 2 + swash + Math.sin(x / 23 + t * 2) * 1.5;
-        if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      }
-      ctx.strokeStyle = C.foam;
-      ctx.lineWidth = 3;
-      ctx.stroke();
-
-      // 螃蟹偶尔路过
-      if (live && !crab && ms > nextCrab) {
-        crab = { t0: ms, dur: 9000 + Math.random() * 5000, dir: Math.random() < 0.5 ? 1 : -1, yf: 0.2 + Math.random() * 0.3 };
-      }
-      if (crab) {
-        const p = (ms - crab.t0) / crab.dur;
-        if (p >= 1) { crab = null; nextCrab = ms + 14000 + Math.random() * 16000; }
-        else {
-          const q = p + Math.sin(p * 30) * 0.008;   // 走走停停
-          const x = crab.dir > 0 ? -30 + (w + 60) * q : w + 30 - (w + 60) * q;
-          const y = sandY(crab.yf);
-          crab.sx = x; crab.sy = y;
-          drawCrab(x, y, s, ms);
-        }
-      }
-
-      if (rest) bottle(rest.x, rest.y, 1.35, s, rest.tint, rest.open);
-
-      // 动画：扔、捞、拔瓶塞、水花
-      for (let i = anims.length - 1; i >= 0; i--) {
-        const a = anims[i];
-        const p = Math.min(1, (ms - a.t0) / a.dur);
-        if (a.kind === 'splash') {
-          ctx.strokeStyle = C.foam;
-          ctx.globalAlpha = 1 - p;
-          ctx.lineWidth = 2;
-          ctx.beginPath(); ctx.ellipse(a.to.x, a.to.y, 6 + p * 30 * s, 2 + p * 8 * s, 0, 0, Math.PI * 2); ctx.stroke();
-          ctx.fillStyle = C.foam;
-          for (let j = 0; j < 6; j++) {
-            const ang = Math.PI * (1.1 + j * 0.16);
-            ctx.beginPath();
-            ctx.arc(a.to.x + Math.cos(ang) * p * 26 * s, a.to.y + Math.sin(ang) * p * 30 * s + p * p * 30 * s, 2.2 * s, 0, Math.PI * 2);
-            ctx.fill();
-          }
-          ctx.globalAlpha = 1;
-        } else if (a.kind === 'throw') {
-          const x = a.from.x + (a.to.x - a.from.x) * p;
-          const y = a.from.y + (a.to.y - a.from.y) * p - Math.sin(Math.PI * p) * h * 0.28;
-          bottle(x, y, p * Math.PI * 4, s * (1 - p * 0.3), 0);
-        } else if (a.kind === 'pick') {
-          const e = 1 - Math.pow(1 - p, 3);
-          const x = a.from.x + (a.to.x - a.from.x) * e;
-          const y = a.from.y + (a.to.y - a.from.y) * e + Math.sin(p * Math.PI * 3) * 4 * (1 - p);
-          bottle(x, y, 0.35 + (1.35 - 0.35) * e, s * (0.82 + 0.18 * e), a.tint);
-        } else if (a.kind === 'cork') {
-          const x = a.from.x + p * 46 * s;
-          const y = a.from.y - Math.sin(Math.PI * p) * 70 * s + p * 26 * s;
-          ctx.save();
-          ctx.translate(x, y); ctx.rotate(p * 9); ctx.scale(s, s);
-          ctx.fillStyle = C.cork; ctx.fillRect(-5, -3, 10, 6);
-          ctx.restore();
-          ctx.globalAlpha = 1 - p;
-          for (let j = 0; j < 10; j++) {
-            const ang = j / 10 * Math.PI * 2;
-            ctx.fillStyle = j % 2 ? '#fff6c8' : '#ffffff';
-            ctx.beginPath();
-            ctx.arc(a.from.x + Math.cos(ang) * p * 34 * s, a.from.y + Math.sin(ang) * p * 34 * s, 2.4 * s * (1 - p * 0.5), 0, Math.PI * 2);
-            ctx.fill();
-          }
-          ctx.globalAlpha = 1;
-        }
-        if (p >= 1) { anims.splice(i, 1); if (a.done) a.done(); }
-      }
-    }
-
-    function shouldRun() {
-      return !document.hidden && !$('#seaView').hidden && (!reduce.matches || anims.length > 0);
-    }
-    function loop() {
-      raf = 0;
-      draw();
-      if (shouldRun()) raf = requestAnimationFrame(loop);
-    }
-    function start() { if (!raf && shouldRun()) raf = requestAnimationFrame(loop); else draw(); }
-    document.addEventListener('visibilitychange', start);
-
-    // 点海上的瓶子 / 螃蟹
-    function hit(e) {
-      const r = cv.getBoundingClientRect();
-      const x = e.clientX - r.left, y = e.clientY - r.top;
-      if (crab && crab.sx != null && Math.hypot(x - crab.sx, y - crab.sy) < 28) return { crab: true };
-      let best = -1, bd = 34;
-      floats.forEach((f, i) => {
-        if (f.sx == null) return;
-        const d = Math.hypot(x - f.sx, y - (f.sy - 6 * f.ss));
-        if (d < bd) { bd = d; best = i; }
-      });
-      return best >= 0 ? { bottle: best } : null;
-    }
-    cv.addEventListener('click', (e) => {
-      const hh = hit(e);
-      if (!hh) return;
-      if (hh.crab && handlers.crab) handlers.crab();
-      else if (hh.bottle != null && handlers.bottle) handlers.bottle(hh.bottle);
-    });
-    cv.addEventListener('pointermove', (e) => { cv.style.cursor = hit(e) ? 'pointer' : ''; });
-
-    function throwAnim() {
-      const to = { x: w * (0.2 + Math.random() * 0.6), y: 0 };
-      to.y = waveY(1, to.x, now());
-      if (reduce.matches) { floats.push({ ...newFloat(1), x: to.x / w, tint: 0 }); draw(); return; }
-      anims.push({
-        kind: 'throw', t0: performance.now(), dur: 1100, from: { x: w / 2, y: h - 60 }, to,
-        done() {
-          anims.push({ kind: 'splash', t0: performance.now(), dur: 800, to });
-          floats.push({ ...newFloat(1), x: to.x / w, tint: 0 });
-        },
-      });
-      start();
-    }
-    function pickAnim(idx) {
-      return new Promise((resolve) => {
-        const t = now();
-        let from, tint = 0;
-        if (floats.length) {
-          const i = idx != null && idx < floats.length ? idx : Math.floor(Math.random() * floats.length);
-          const f = floats.splice(i, 1)[0];
-          const fx = floatX(f, t);
-          from = { x: fx, y: waveY(f.L, fx, t) };
-          tint = f.tint;
-        } else {
-          from = { x: w * 0.5, y: layerY(2) };
-        }
-        const to = { x: w * 0.5 + (Math.random() - 0.5) * 80, y: shore() + (h - shore()) * 0.22 };
-        if (reduce.matches) { rest = { ...to, tint, open: true }; draw(); resolve(); return; }
-        anims.push({
-          kind: 'pick', t0: performance.now(), dur: 1300, from, to, tint,
-          done() {
-            rest = { ...to, tint, open: true };
-            const neck = { x: to.x + Math.sin(1.35) * 28 * k(), y: to.y - Math.cos(1.35) * 28 * k() };
-            anims.push({ kind: 'cork', t0: performance.now(), dur: 650, from: neck, done: resolve });
-          },
-        });
-        start();
-      });
-    }
-    function clearRest() { rest = null; draw(); }
-    function on(name, fn) { handlers[name] = fn; }
-
-    return { start, setCount, throwAnim, pickAnim, clearRest, on };
-  })();
-
-  // ---------- 页面切换 ----------
-  function showTab(which) {
-    const mine = which === 'mine';
-    $('#seaView').hidden = mine;
-    $('#mineView').hidden = !mine;
-    $('#tabSea').setAttribute('aria-selected', String(!mine));
-    $('#tabMine').setAttribute('aria-selected', String(mine));
-    if (mine) renderMine(); else sea.start();
-    const want = mine ? '#mine' : '';
-    if (location.hash !== want) history.replaceState(null, '', want || location.pathname + location.search);
+  // ---------- 海面 ----------
+  const sea = window.createSea($('#sea'), {
+    still: reduce,
+    onBottle(own, i) { if (own) openBottle(own); else doPick(i); },
+    onSay: toast,
+    onTime(name) {
+      document.documentElement.dataset.time = name;
+      document.querySelector('meta[name="theme-color"]').content = { dawn: '#a5cfe3', day: '#8bd0ee', dusk: '#39386e', night: '#0a1330' }[name];
+    },
+  });
+  function syncMotion() {
+    document.documentElement.classList.toggle('still', reduce.matches);
+    $('#motionBtn').hidden = !lessMotion.matches;
+    $('#motionBtn').textContent = reduce.matches ? '让海动起来' : '让海静下来';
+    sea.wake();
   }
-  $('#tabSea').addEventListener('click', () => showTab('sea'));
-  $('#tabMine').addEventListener('click', () => showTab('mine'));
-  window.addEventListener('hashchange', () => showTab(location.hash === '#mine' ? 'mine' : 'sea'));
+  $('#motionBtn').addEventListener('click', () => { store.set('db-motion', reduce.matches ? '1' : '0'); syncMotion(); });
+  lessMotion.addEventListener('change', syncMotion);
+  syncMotion();
+  // 真正能捞的 = 海上所有的 - 自己扔的 - 已经捞过的
+  let statsOk = false, dataOk = !ONLINE;
+  function syncSea() {
+    if (!statsOk) return;
+    const own = data.mine.filter((b) => !b.hidden).map((b) => b.id);
+    const had = myPicks().filter((p) => p.bottle && !p.bottle.hidden).length;
+    const left = dataOk ? Math.max(0, floating - own.length - had) : floating;
+    sea.setBottles(left, own);
+    $('#seaCount').textContent = left ? `海上有 ${left} 个瓶子等你捞`
+      : own.length ? '你的瓶子漂在海上，等人来捞'
+        : floating ? '能捞的都捞过了，等新瓶子漂来' : '海上还没有瓶子，扔第一个吧';
+  }
 
   // ---------- 我的瓶子 ----------
-  function itemHtml(id, body, meta, unread, cls) {
-    return `<li><button type="button" class="item${cls ? ' ' + cls : ''}" data-id="${Number(id)}">`
-      + '<span class="ico" aria-hidden="true"></span>'
-      + `<span class="txt"><span class="ex">${esc(body)}</span><span class="meta">${esc(meta)}</span></span>`
-      + (unread ? '<span class="new">新回信</span>' : '')
-      + '</button></li>';
+  const GLASS = [['#bdeae6', '#2b7f88'], ['#c0e2b4', '#4d8453'], ['#f3d493', '#a87a34']];
+  function glassSvg(id) {
+    const [fill, line] = GLASS[Number(id) % 3 || 0];
+    return `<svg class="glass" viewBox="0 0 34 64" aria-hidden="true"><rect x="12.5" y="1" width="9" height="9" rx="1.5" fill="#b07a45"/>
+      <path d="M12 9v9c0 6-9 7-9 16v23q0 5 5 5h18q5 0 5-5V34c0-9-9-10-9-16V9z" fill="${fill}" stroke="${line}" stroke-width="1.6"/>
+      <rect x="11" y="28" width="12" height="29" fill="#fff8e2"/><rect x="11" y="40" width="12" height="3.5" fill="#d2432c"/>
+      <path d="M7 36v17" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>`;
+  }
+  let seg = 'thrown';
+  function itemHtml(id, body, meta, unread, gone) {
+    return `<li><button type="button" class="item${gone ? ' gone' : ''}" data-id="${Number(id)}">${glassSvg(id)}
+      <span><span class="ex">${esc(body)}</span><span class="meta">${unread ? '<span class="new">有新回信</span> · ' : ''}${esc(meta)}</span></span></button></li>`;
   }
   function renderMine() {
-    $('#thrown').innerHTML = data.mine.length
+    const mp = myPicks();
+    $('#nThrown').textContent = data.mine.length || '';
+    $('#nPicked').textContent = mp.length || '';
+    for (const [id, name] of [['#segThrown', 'thrown'], ['#segPicked', 'picked']]) $(id).setAttribute('aria-selected', String(seg === name));
+    $('#segThrown').classList.toggle('unread', data.mine.some((b) => unreadBottle(b.id)));
+    $('#segPicked').classList.toggle('unread', mp.some((p) => unreadBottle(p.bottle_id)));
+    $('#mineList').setAttribute('aria-labelledby', seg === 'thrown' ? 'segThrown' : 'segPicked');
+    const rows = seg === 'thrown'
       ? data.mine.map((b) => {
         const n = data.replies.filter((r) => r.bottle_id === b.id).length;
-        const meta = [`${ago(b.created_at)}扔出`, b.hidden ? '已收回' : '', `被 ${b.pick_count} 人捞到`, n ? `${n} 条回复` : '']
-          .filter(Boolean).join(' · ');
-        return itemHtml(b.id, b.body, meta, unreadBottle(b.id), b.hidden ? 'gone' : '');
-      }).join('')
-      : '<li class="empty"><span class="ico" aria-hidden="true"></span>你还没扔过瓶子。去海边写一张，看看谁会捞到它。</li>';
-
-    const mp = myPicks();
-    $('#picked').innerHTML = mp.length
-      ? mp.map((p) => {
+        const meta = [b.hidden ? '已收回' : b.pick_count ? `${b.pick_count} 人捞到过` : '还在漂', n ? `${n} 句对话` : '', ago(b.created_at)];
+        return itemHtml(b.id, b.body, meta.filter(Boolean).join(' · '), unreadBottle(b.id), b.hidden);
+      })
+      : mp.map((p) => {
         const n = thread(p.bottle_id, uid).length;
-        const meta = `${ago(p.picked_at)}捞到 · ${n ? `${n} 条对话` : '还没聊过'}`;
-        return itemHtml(p.bottle_id, p.bottle ? p.bottle.body : '（这个瓶子已经不在了）', meta, unreadThread(p.bottle_id, uid), 'got');
-      }).join('')
-      : '<li class="empty"><span class="ico" aria-hidden="true"></span>还没捞到过瓶子。去海边点一个漂着的瓶子试试。</li>';
-
-    $('#nThrown').textContent = data.mine.length ? String(data.mine.length) : '';
-    $('#nPicked').textContent = mp.length ? String(mp.length) : '';
-    const picked = data.mine.reduce((n, b) => n + (b.pick_count || 0), 0);
-    const got = data.replies.filter((r) => r.owner === uid && r.author !== uid).length
-      + data.replies.filter((r) => r.picker === uid && r.author !== uid).length;
-    $('#mineSummary').innerHTML = data.mine.length || mp.length
-      ? `你扔出去 <b>${data.mine.length}</b> 个瓶子，它们一共被捞起 <b>${picked}</b> 次；你捞到过 <b>${mp.length}</b> 个，收到 <b>${got}</b> 条回信。`
-      : '这里会放着你扔出去和捞到的瓶子。';
+        return itemHtml(p.bottle_id, p.bottle ? p.bottle.body : '（这个瓶子已经不在了）', [n ? `${n} 句对话` : '还没回信', `${ago(p.picked_at)}捞到`].join(' · '), unreadBottle(p.bottle_id), !p.bottle);
+      });
+    $('#mineList').innerHTML = rows.join('') || `<li class="empty">${glassSvg(0)}${seg === 'thrown' ? '你还没扔过瓶子' : '你还没捞到过瓶子'}</li>`;
     updateBadge();
   }
-  for (const id of ['#thrown', '#picked']) {
-    $(id).addEventListener('click', (e) => {
-      const b = e.target.closest('.item');
-      if (b) openBottle(Number(b.dataset.id));
-    });
+  function showMine(open) {
+    const was = !$('#mine').hidden;
+    if (open && !was && !data.mine.some((b) => unreadBottle(b.id))
+      && (myPicks().some((p) => unreadBottle(p.bottle_id)) || !data.mine.length)) seg = myPicks().length ? 'picked' : 'thrown';
+    $('#mine').hidden = !open;
+    $('#mineBtn').setAttribute('aria-expanded', String(open));
+    if (open) { renderMine(); if (!was) $('#mineClose').focus(); } else if (was) $('#mineBtn').focus();
+    if (open !== (location.hash === '#mine')) history.replaceState(null, '', open ? '#mine' : location.pathname + location.search);
   }
+  $('#mineBtn').addEventListener('click', () => showMine($('#mine').hidden));
+  $('#mineClose').addEventListener('click', () => showMine(false));
+  $('#segThrown').addEventListener('click', () => { seg = 'thrown'; renderMine(); });
+  $('#segPicked').addEventListener('click', () => { seg = 'picked'; renderMine(); });
+  window.addEventListener('hashchange', () => showMine(location.hash === '#mine'));
+  $('#mineList').addEventListener('click', (e) => {
+    const b = e.target.closest('.item');
+    if (b) openBottle(Number(b.dataset.id));
+  });
 
   // ---------- 信纸弹层 ----------
-  const sheet = $('#sheet'), sheetBody = $('#sheetBody');
+  const sheet = $('#sheet'), sheetBody = $('#sheetBody'), card = sheet.querySelector('.card');
   let sheetState = null, lastFocus = null;
 
   function openSheet(html, state, focusSel) {
-    lastFocus = document.activeElement;
+    if (sheet.hidden) lastFocus = document.activeElement;
+    card.classList.remove('fold');
     sheetBody.innerHTML = html;
     sheet.hidden = false;
+    $('#app').inert = true;   // 键盘焦点留在信纸里
     sheetState = state;
-    sheet.querySelector('.paper').scrollTop = 0;
-    const f = focusSel ? sheetBody.querySelector(focusSel) : null;
-    (f || $('#sheetClose')).focus();
+    sheetBody.scrollTop = 0;
+    ((focusSel && sheetBody.querySelector(focusSel)) || card).focus();
   }
   function closeSheet() {
     if (sheet.hidden) return;
     sheet.hidden = true;
+    $('#app').inert = false;
     sheetState = null;
-    sea.clearRest();
-    if (!$('#mineView').hidden) renderMine();
-    if (lastFocus && lastFocus.focus) lastFocus.focus();
+    if (!$('#mine').hidden) renderMine();
+    if (lastFocus && lastFocus.isConnected) lastFocus.focus();
   }
   $('#sheetClose').addEventListener('click', closeSheet);
   sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.isComposing) return;
+    if (!sheet.hidden) closeSheet(); else if (!$('#mine').hidden) showMine(false);
+  });
 
   // 写纸条
   const IDEAS = [
@@ -721,34 +303,31 @@
   ];
   function openWrite() {
     if (readOnly) { toast('现在只能看海，扔不了瓶子'); return; }
-    openSheet(`
-      <h2 id="sheetTitle">写一张纸条</h2>
-      <form id="writeForm">
-        <label for="wBody">想对陌生人说的话</label>
-        <textarea id="wBody" maxlength="500" required placeholder="今天发生了什么？有什么想问的？随便写写。"></textarea>
-        <div class="idea-row">
-          <button type="button" class="btn small" id="wIdeaBtn">没灵感？</button>
-          <span class="idea" id="wIdea"></span>
-          <span class="count" id="wCount">0 / 500</span>
+    openSheet(`<form id="writeForm" class="letter">
+        <h2 id="sheetTitle">写一张纸条</h2>
+        <textarea id="wBody" class="lined" maxlength="500" required aria-label="纸条内容" placeholder="写给捞到它的陌生人…"></textarea>
+        <div class="under">
+          <button type="button" class="link" id="wIdeaBtn">不知道写什么？</button>
+          <span class="count" id="wCount"></span>
         </div>
-        <label for="wSig">署名（可以不填）</label>
-        <input id="wSig" maxlength="16" autocomplete="off" placeholder="比如：一只路过的猫">
-        <p class="err" id="wErr" hidden></p>
-        <div class="btns">
-          <button type="button" class="btn" data-close>算了</button>
-          <button type="submit" class="btn primary" id="wGo">装进瓶子，扔进海里</button>
-        </div>
+        <label class="sign">—— <input id="wSig" maxlength="16" autocomplete="off" placeholder="署名，可以不写" aria-label="署名，可以不写"></label>
+        <p class="err" id="wErr" role="alert" hidden></p>
+        <button type="submit" class="btn go" id="wGo">装进瓶子，扔出去</button>
       </form>`, { kind: 'write' }, '#wBody');
-    const body = $('#wBody'), sig = $('#wSig');
+    const body = $('#wBody'), idea = $('#wIdeaBtn');
     body.value = store.get('db-draft') || '';
-    sig.value = store.get('db-sig') || '';
-    const count = () => { $('#wCount').textContent = `${body.value.length} / 500`; };
-    count();
-    body.addEventListener('input', () => { count(); store.set('db-draft', body.value); });
-    $('#wIdeaBtn').addEventListener('click', () => {
-      const idea = IDEAS[Math.floor(Math.random() * IDEAS.length)];
-      $('#wIdea').textContent = idea;
-      body.placeholder = idea;
+    $('#wSig').value = store.get('db-sig') || '';
+    const sync = () => {
+      $('#wCount').textContent = `${body.value.length} / 500`;
+      $('#wGo').disabled = !body.value.trim();
+      idea.hidden = !!body.value;   // 话题显示在空白的纸上，动笔以后就收起来
+    };
+    sync();
+    body.addEventListener('input', () => { sync(); store.set('db-draft', body.value); });
+    let n = Math.floor(Math.random() * IDEAS.length);
+    idea.addEventListener('click', () => {
+      body.placeholder = IDEAS[n++ % IDEAS.length];
+      idea.textContent = '换一个话题';
       body.focus();
     });
   }
@@ -765,14 +344,18 @@
       data.mine.unshift({ id: r.id, body, signature: sig || null, pick_count: 0, hidden: false, created_at: r.created_at || new Date().toISOString() });
       store.set('db-draft', '');
       store.set('db-sig', sig);
+      if (!reduce.matches) {   // 纸条折起来，再从岸边扔出去
+        card.classList.add('fold');
+        await new Promise((ok) => setTimeout(ok, 400));
+      }
       closeSheet();
-      sea.throwAnim();
       floating++;
-      showCount();
+      sea.throwBottle(r.id);
+      syncSea();
       renderMine();
-      toast('瓶子漂走了。有人捞到并回信时，会出现在“我的瓶子”里。');
+      toast('瓶子漂走了，有人回信会告诉你');
     } catch (ex) {
-      err.textContent = ex.message || '没扔出去，稍后再试';
+      err.textContent = say(ex, '没扔出去，检查一下网络再试');
       err.hidden = false;
       go.disabled = false;
     }
@@ -785,81 +368,90 @@
     if (picking) return;
     picking = true;
     updateButtons();
+    sea.hook(idx, true);
     try {
       const b = await api.pick();
       if (!b) {
-        toast(floating > 0 ? '能捞的瓶子你都捞过了。等别人再扔一些，或者你先扔一个。' : '海面上还没有瓶子。先扔一个吧。');
+        toast(floating > 0 ? '能捞的都捞过了，等新瓶子漂来吧' : '海上还没有瓶子，先扔一个吧');
+        refreshStats();
         return;
       }
       if (!data.picks.some((p) => p.bottle_id === b.id && p.picker === uid)) {
         data.picks.unshift({ bottle_id: b.id, picker: uid, owner: null, picked_at: b.picked_at || new Date().toISOString(), bottle: b });
       }
-      await sea.pickAnim(idx);
+      await sea.catchBottle(idx);
       openBottle(b.id, true);
+      syncSea();
     } catch (ex) {
-      toast(ex.message || '没捞到，稍后再试');
+      toast(say(ex, '没捞到，检查一下网络再试'));
     } finally {
+      sea.hook(idx, false);
       picking = false;
       updateButtons();
     }
   }
 
   // 看一个瓶子（自己的 → 所有对话；捞到的 → 和瓶主的对话）
-  function stampHtml(created) {
+  // 邮票有三种图案，按瓶子编号轮换；邮戳上是扔出去的日期
+  function stampHtml(id, created) {
     const d = new Date(created);
     if (Number.isNaN(d.getTime())) return '';
-    const ms = Date.now() - d.getTime();
-    const date = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
-    return `<div class="stamp" aria-hidden="true"><small>已漂流</small><b>${esc(ms < 60000 ? '刚刚' : dur(ms))}</b><small>${esc(date)}</small></div>`;
+    const two = (n) => String(n).padStart(2, '0');
+    const art = [
+      '<rect width="56" height="68" fill="#f7b267"/><circle cx="28" cy="30" r="13" fill="#fff1c9"/><path d="M0 40q7-6 14 0t14 0 14 0 14 0v28H0z" fill="#2b8c9b"/><path d="M0 52q7-6 14 0t14 0 14 0 14 0v16H0z" fill="#17607a"/>',
+      '<rect width="56" height="68" fill="#24386b"/><path d="M36 12a12 12 0 1 0 8 19 14 14 0 0 1-8-19z" fill="#fdf0c4"/><path d="M12 14h2v2h-2zM18 30h2v2h-2zM48 42h2v2h-2z" fill="#fff"/><path d="M0 50q7-6 14 0t14 0 14 0 14 0v18H0z" fill="#4f8fb8"/>',
+      '<rect width="56" height="68" fill="#bfe3e4"/><path d="M29 12v32H48zM26 20v24H12z" fill="#fff"/><path d="M8 47h42l-7 9H15z" fill="#cf412a"/><path d="M0 56q7-5 14 0t14 0 14 0 14 0v12H0z" fill="#2b8c9b"/>',
+    ][Number(id) % 3 || 0];
+    return `<svg class="stamp" viewBox="0 0 128 96" aria-hidden="true">
+      <g transform="translate(60 6)"><rect width="64" height="76" fill="#eadcbb"/><svg x="4" y="4" width="56" height="68" viewBox="0 0 56 68">${art}</svg>
+      <rect width="64" height="76" fill="none" stroke="#fffcf3" stroke-width="5" stroke-linecap="round" stroke-dasharray="0 8"/></g>
+      <g transform="translate(42 56) rotate(-14)" fill="none" stroke="#2b3f63" stroke-width="1.8" opacity=".82"><circle r="33"/><circle r="27" stroke-width="1"/>
+      <path d="M36-10q8-6 16 0t16 0M37 0q8-6 16 0t16 0M36 10q8-6 16 0t16 0"/>
+      <g fill="#2b3f63" stroke="none" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="700"><text y="-5" font-size="12">${d.getFullYear()}</text><text y="12" font-size="16">${two(d.getMonth() + 1)}.${two(d.getDate())}</text></g></g></svg>`;
   }
-  function letterHtml(body, sig, meta, created) {
-    return `<h2 id="sheetTitle" class="sr">纸条</h2>
-      ${created ? stampHtml(created) : ''}
-      <p class="letter">${esc(body)}</p>
-      <p class="sig">—— ${esc(sig || '一位没留名字的人')}</p>
-      <p class="pmeta">${esc(meta)}</p>`;
+  function letterHtml(title, meta, id, b) {
+    return `<article class="letter">
+      <header class="lhead"><div><h2 id="sheetTitle">${esc(title)}</h2><p class="pmeta">${esc(meta)}</p></div>${stampHtml(id, b.created_at)}</header>
+      <p class="ltext">${esc(b.body || '（这个瓶子已经不在了）')}</p>
+      <p class="sig">—— ${esc(b.signature || '没留名字的人')}</p>
+    </article>`;
   }
   function msgHtml(r, other) {
     const me = r.author === uid;
-    return `<li class="msg${me ? ' me' : ''}" data-id="${Number(r.id)}"><small>${me ? '你' : esc(other)} · ${esc(ago(r.created_at))}</small>${esc(r.body)}</li>`;
+    return `<li class="msg${me ? ' me' : ''}" data-id="${Number(r.id)}"><p>${esc(r.body)}</p><small>${me ? '你' : esc(other)} · ${esc(ago(r.created_at))}</small></li>`;
   }
   function threadHtml(bid, picker, title, other) {
-    const msgs = thread(bid, picker);
-    const hint = other === '瓶主' ? '想对写纸条的人说点什么？' : '对方还没说话。你也可以先打个招呼。';
     return `<section class="thread" data-bid="${Number(bid)}" data-picker="${esc(picker)}" data-other="${esc(other)}">
       ${title ? `<h3>${esc(title)}</h3>` : ''}
-      <ol class="msgs">${msgs.map((r) => msgHtml(r, other)).join('')}</ol>
-      <p class="quiet"${msgs.length ? ' hidden' : ''}>${hint}</p>
+      <ol class="msgs">${thread(bid, picker).map((r) => msgHtml(r, other)).join('')}</ol>
       <form class="reply" data-reply>
-        <textarea maxlength="300" required placeholder="写一句回信…" aria-label="回信"></textarea>
-        <p class="err" hidden></p>
-        <button type="submit" class="btn primary">寄出</button>
+        <textarea rows="1" maxlength="300" required placeholder="${other === '瓶主' ? '给瓶主回一句…' : '给对方写一句…'}" aria-label="回信"></textarea>
+        <button type="submit" class="btn">寄出</button>
       </form>
+      <p class="err" role="alert" hidden></p>
     </section>`;
   }
+  const pickerTitle = (p, i) => `第 ${i + 1} 个捞到的人 · ${ago(p.picked_at)}`;
   function openBottle(id, fresh) {
     const own = data.mine.find((b) => b.id === id);
     let html;
     if (own) {
       const ps = picksOf(id);
-      html = letterHtml(own.body, own.signature,
-        `${ago(own.created_at)}扔出 · 被 ${own.pick_count} 人捞到${own.hidden ? ' · 已收回，别人捞不到了' : ''}`, own.created_at)
-        + `<div class="threads">${ps.length
-          ? ps.map((p, i) => threadHtml(id, p.picker, `第 ${i + 1} 位捞到的人 · ${ago(p.picked_at)}捞到`, '对方')).join('')
-          : '<p class="quiet" data-none>还没人捞到它，它还在海上漂着。</p>'}</div>`
-        + `<div class="btns">${own.hidden ? '' : '<button type="button" class="btn danger" data-retract>收回这个瓶子</button>'}
-           <button type="button" class="btn" data-close>关上</button></div>`;
+      html = letterHtml('你扔的瓶子', `${ago(own.created_at)}扔出，${own.pick_count ? `${own.pick_count} 人捞到过` : '还没人捞到'}${own.hidden ? '，已收回' : ''}`, id, own)
+        + `<div class="talk"><div class="threads">${ps.length
+          ? ps.map((p, i) => threadHtml(id, p.picker, pickerTitle(p, i), '对方')).join('')
+          : `<p class="quiet" data-none>${own.hidden ? '它没被人捞到过，现在已经收回来了。' : '它还在海上漂着，等人捞起来。'}</p>`}</div>
+          <div class="foot">${own.hidden ? '' : '<button type="button" class="link danger" data-retract>收回这个瓶子</button>'}</div></div>`;
     } else {
       const p = data.picks.find((x) => x.bottle_id === id && x.picker === uid);
       if (!p) return;
       const b = p.bottle || {};
-      const meta = fresh
-        ? `这个瓶子漂了 ${dur(Date.now() - new Date(b.created_at).getTime())}，你是第 ${b.pick_count || 1} 个捞到它的人`
-        : `${ago(p.picked_at)}捞到 · 它是 ${ago(b.created_at)}扔出的`;
-      html = letterHtml(b.body || '（这个瓶子已经不在了）', b.signature, meta, b.created_at)
-        + `<div class="threads">${threadHtml(id, uid, '', '瓶主')}</div>`
-        + `<div class="btns">${fresh ? '<button type="button" class="btn" data-again>再捞一个</button>' : ''}
-           <button type="button" class="btn" data-close>收好，关上</button></div>`;
+      const meta = !b.created_at ? `${ago(p.picked_at)}捞到`
+        : fresh ? `漂了 ${dur(Date.now() - new Date(b.created_at).getTime())}，你是第 ${b.pick_count || 1} 个捞到它的人`
+          : `漂了 ${dur(new Date(p.picked_at) - new Date(b.created_at))}后，被你捞到`;
+      html = letterHtml('陌生人的瓶子', meta, id, b)
+        + `<div class="talk"><div class="threads">${threadHtml(id, uid, '', '瓶主')}</div>
+          <div class="foot">${fresh ? '<button type="button" class="link" data-again>放好，再捞一个</button>' : ''}</div></div>`;
     }
     openSheet(html, { kind: 'bottle', id });
     markSeen(id);
@@ -877,7 +469,7 @@
         if (have.has(p.picker)) return;
         const none = box.querySelector('[data-none]');
         if (none) none.remove();
-        box.insertAdjacentHTML('beforeend', threadHtml(id, p.picker, `第 ${i + 1} 位捞到的人 · ${ago(p.picked_at)}捞到`, '对方'));
+        box.insertAdjacentHTML('beforeend', threadHtml(id, p.picker, pickerTitle(p, i), '对方'));
       });
     }
     for (const sec of sheetBody.querySelectorAll('.thread')) {
@@ -886,7 +478,6 @@
       for (const r of thread(id, sec.dataset.picker)) {
         if (shown.has(r.id)) continue;
         ol.insertAdjacentHTML('beforeend', msgHtml(r, sec.dataset.other));
-        sec.querySelector('.quiet').hidden = true;
       }
     }
     markSeen(id);
@@ -897,14 +488,14 @@
     data.replies.push(r);
     data.replies.sort((a, b) => a.id - b.id);
     syncOpenSheet();
-    if (!$('#mineView').hidden) renderMine(); else updateBadge();
+    if (!$('#mine').hidden) renderMine(); else updateBadge();
     return true;
   }
 
   async function submitReply(form) {
     const sec = form.closest('.thread');
     const bid = Number(sec.dataset.bid), picker = sec.dataset.picker;
-    const ta = form.querySelector('textarea'), btn = form.querySelector('button'), err = form.querySelector('.err');
+    const ta = form.querySelector('textarea'), btn = form.querySelector('button'), err = sec.querySelector('.err');
     const body = ta.value.trim();
     if (!body) return;
     btn.disabled = true;
@@ -912,9 +503,10 @@
     try {
       const r = await api.reply(bid, picker, body);
       ta.value = '';
+      ta.style.height = '';
       addReply({ id: r.id, bottle_id: bid, picker, owner: null, author: uid, body, created_at: r.created_at || new Date().toISOString() });
     } catch (ex) {
-      err.textContent = ex.message || '没寄出去，稍后再试';
+      err.textContent = say(ex, '没寄出去，检查一下网络再试');
       err.hidden = false;
     } finally {
       btn.disabled = false;
@@ -924,7 +516,8 @@
   async function retract(btn) {
     if (!btn.dataset.armed) {
       btn.dataset.armed = '1';
-      btn.textContent = '确定收回？收回后别人就捞不到了';
+      btn.textContent = '再点一次，确认收回';
+      setTimeout(() => { if (btn.isConnected && !btn.disabled) { delete btn.dataset.armed; btn.textContent = '收回这个瓶子'; } }, 4000);
       return;
     }
     const id = sheetState && sheetState.id;
@@ -934,13 +527,12 @@
       const b = data.mine.find((x) => x.id === id);
       if (b) b.hidden = true;
       floating = Math.max(0, floating - 1);
-      showCount();
-      sea.setCount(floating);
-      btn.remove();
-      toast('瓶子收回来了，已有的对话还在');
+      syncSea();
       renderMine();
+      if (sheetState && sheetState.id === id) openBottle(id);
+      toast('瓶子收回来了，聊过的话还在');
     } catch (ex) {
-      toast(ex.message || '没收回来，稍后再试');
+      toast(say(ex, '没收回来，检查一下网络再试'));
       btn.disabled = false;
     }
   }
@@ -953,9 +545,13 @@
   sheetBody.addEventListener('click', (e) => {
     const t = e.target.closest('button');
     if (!t) return;
-    if (t.hasAttribute('data-close')) closeSheet();
-    else if (t.hasAttribute('data-retract')) retract(t);
+    if (t.hasAttribute('data-retract')) retract(t);
     else if (t.hasAttribute('data-again')) { closeSheet(); doPick(); }
+  });
+  sheetBody.addEventListener('input', (e) => {   // 回信框跟着字数长高
+    if (!e.target.closest('.reply')) return;
+    e.target.style.height = 'auto';
+    e.target.style.height = `${e.target.scrollHeight + 2}px`;
   });
   // Ctrl/⌘ + 回车 发送
   sheetBody.addEventListener('keydown', (e) => {
@@ -969,7 +565,8 @@
   function onReplyEvent(r) {
     if (!r || typeof r.id !== 'number') return;
     const fresh = addReply(r);
-    if (fresh && r.author !== uid) toast(r.owner === uid ? '有人回了你的瓶子' : '瓶主给你回信了');
+    const reading = sheetState && sheetState.id === r.bottle_id;   // 正开着这封信，就不用再提示
+    if (fresh && !reading && r.author !== uid) toast(r.owner === uid ? '有人回了你的瓶子' : '瓶主给你回信了');
   }
   function onPickEvent(p) {
     if (!p || typeof p.bottle_id !== 'number') return;
@@ -981,7 +578,7 @@
     if (b) b.pick_count++;
     toast('你的一个瓶子被人捞起来了');
     syncOpenSheet();
-    if (!$('#mineView').hidden) renderMine();
+    if (!$('#mine').hidden) renderMine();
   }
 
   // ---------- 加载 ----------
@@ -992,20 +589,22 @@
       data.mine = all.mine || [];
       data.picks = all.picks || [];
       data.replies = all.replies || [];
+      dataOk = true;
+      syncSea();
       renderMine();
       syncOpenSheet();
     } catch (ex) {
-      banner('读不到你的瓶子：' + (ex.message || '数据库还没建好') + '。请确认已经运行过 supabase/schema.sql。');
+      banner('暂时读不到你的瓶子，刷新页面再试');
     }
   }
   async function refreshStats() {
     try {
       const s = await api.stats();
       floating = Number(s && s.floating) || 0;
-      showCount();
-      sea.setCount(floating);
+      statsOk = true;
+      syncSea();
     } catch (ex) {
-      $('#seaCount').textContent = '看不清海面（数据库还没建好？）';
+      $('#seaCount').textContent = '海上起雾了，暂时看不清';
     }
   }
 
@@ -1016,19 +615,16 @@
   }
   $('#throwBtn').addEventListener('click', openWrite);
   $('#pickBtn').addEventListener('click', () => doPick());
-  const CRAB = ['螃蟹：我只是路过。', '螃蟹：横着走才是正经走法。', '螃蟹：别捞我，我不是瓶子。', '螃蟹：今天的沙子有点烫脚。', '螃蟹：你也在等回信吗？'];
-  sea.on('bottle', (i) => doPick(i));
-  sea.on('crab', () => toast(CRAB[Math.floor(Math.random() * CRAB.length)]));
 
   async function boot() {
-    showTab(location.hash === '#mine' ? 'mine' : 'sea');
+    if (location.hash === '#mine') showMine(true);
     updateButtons();
-    if (!ONLINE) banner('还没配置 Supabase：现在是本地试玩，海里是几张示例纸条，别人看不到你写的东西。');
+    if (!ONLINE) banner('本地试玩：海里是示例纸条');
     try {
       await api.init();
     } catch (ex) {
       readOnly = true;
-      banner('没能拿到匿名身份，现在只能看海。（管理员：请在 Supabase 里打开 Allow anonymous sign-ins）');
+      banner('连不上大海，现在只能看看风景。刷新页面再试');
     }
     updateButtons();
     refreshStats();

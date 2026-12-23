@@ -5,60 +5,54 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>漂流瓶</title>
 <meta name="description" content="写一张纸条装进瓶子扔进海里，再捞起陌生人的瓶子。可以回信，每段对话只有你们两个人能看到。">
-<meta name="theme-color" content="#9fd8e6">
+<meta name="theme-color" content="#8bd0ee">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='13' y='2' width='6' height='5' rx='1' fill='%23a8743f'/%3E%3Crect x='12' y='6' width='8' height='6' fill='%23bfeee9'/%3E%3Crect x='7' y='11' width='18' height='19' rx='5' fill='%23bfeee9' stroke='%23136d7b' stroke-width='1.5'/%3E%3Crect x='11' y='15' width='10' height='11' rx='1' fill='%23fff6df'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 <div id="app">
+  <canvas id="sea" aria-hidden="true"></canvas>
+
   <header class="top">
-    <div class="brand">
+    <div>
       <h1>漂流瓶</h1>
       <p id="seaCount">正在看海面…</p>
+      <button id="motionBtn" type="button" class="motion" hidden></button>
     </div>
-    <nav class="tabs" role="tablist" aria-label="页面">
-      <button id="tabSea" role="tab" type="button" aria-selected="true" aria-controls="seaView">海边</button>
-      <button id="tabMine" role="tab" type="button" aria-selected="false" aria-controls="mineView">我的瓶子<b id="badge" class="badge" hidden>0</b></button>
-    </nav>
+    <button id="mineBtn" type="button" class="mine-btn" aria-expanded="false" aria-controls="mine">我的瓶子<b id="badge" class="badge" hidden>0</b></button>
   </header>
+  <p id="banner" class="banner" hidden></p>
 
-  <main>
-    <section id="seaView" role="tabpanel" aria-labelledby="tabSea">
-      <canvas id="sea" aria-hidden="true"></canvas>
-      <p id="banner" class="banner" hidden></p>
-      <div class="actions">
-        <button id="throwBtn" type="button" class="big primary">写一张纸条，扔进海里</button>
-        <button id="pickBtn" type="button" class="big">捞一个瓶子</button>
-      </div>
-    </section>
+  <div class="actions">
+    <button id="throwBtn" type="button" class="big primary">扔一个瓶子</button>
+    <button id="pickBtn" type="button" class="big">捞一个瓶子</button>
+  </div>
 
-    <section id="mineView" role="tabpanel" aria-labelledby="tabMine" hidden>
-      <p id="mineSummary" class="summary"></p>
-      <div class="cols">
-        <div>
-          <h2>我扔出去的 <span id="nThrown" class="n"></span></h2>
-          <ul id="thrown" class="list"></ul>
-        </div>
-        <div>
-          <h2>我捞到的 <span id="nPicked" class="n"></span></h2>
-          <ul id="picked" class="list"></ul>
-        </div>
+  <aside id="mine" aria-label="我的瓶子" hidden>
+    <div class="mine-head">
+      <h2>我的瓶子</h2>
+      <button type="button" class="x" id="mineClose" aria-label="关闭我的瓶子">×</button>
+      <div class="seg" role="tablist" aria-label="哪一类瓶子">
+        <button type="button" role="tab" id="segThrown" aria-controls="mineList" aria-selected="true">我扔的 <span id="nThrown"></span></button>
+        <button type="button" role="tab" id="segPicked" aria-controls="mineList" aria-selected="false">我捞的 <span id="nPicked"></span></button>
       </div>
-    </section>
-  </main>
+    </div>
+    <ul id="mineList" class="list" role="tabpanel" aria-labelledby="segThrown"></ul>
+  </aside>
 </div>
 
 <div id="sheet" class="sheet" hidden>
-  <div class="paper" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+  <div class="card" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
     <button type="button" class="x" id="sheetClose" aria-label="关闭">×</button>
     <div id="sheetBody"></div>
   </div>
 </div>
 
-<div id="toast" role="status" aria-live="polite" hidden></div>
+<div id="toast" role="status" aria-live="polite"></div>
 
 <script src="vendor/supabase.js"></script>
 <script src="config.js?v=2"></script>
-<script src="app.js?v=3"></script>
+<script src="sea.js?v=4"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>
